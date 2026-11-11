@@ -79,8 +79,7 @@ section .text
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket, r12 = connection socket, r13 = bytes received
-;   r14 = bytes sent
+;   rbx = listening socket
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -129,7 +128,51 @@ _start:
     syscall
     test rax, rax
     js .accept_loop
-    mov r12, rax
+
+    ; void handle_connection(i32 fd)
+    mov edi, eax
+    call handle_connection
+    jmp .accept_loop
+    
+.socket_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [socket_failed_msg]
+    mov esi, SOCKET_FAILED_MSG_LEN
+    call fatal
+
+.setsockopt_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [setsockopt_failed_msg]
+    mov esi, SETSOCKOPT_FAILED_MSG_LEN
+    call fatal
+
+.bind_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [bind_failed_msg]
+    mov esi, BIND_FAILED_MSG_LEN
+    call fatal
+
+.listen_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [listen_failed_msg]
+    mov esi, LISTEN_FAILED_MSG_LEN
+    call fatal
+
+; void handle_connection(i32 fd)
+;   r12 = connection socket, r13 = bytes received, r14 = bytes sent
+handle_connection:
+    push rbp
+    mov rbp, rsp
+    push r12
+    push r13
+    push r14
+    sub rsp, 8
+
+    mov r12d, edi
     xor r13d, r13d
 
 .read_loop:
@@ -181,35 +224,13 @@ _start:
     mov eax, SYS_CLOSE
     mov edi, r12d
     syscall
-    jmp .accept_loop
-    
-.socket_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [socket_failed_msg]
-    mov esi, SOCKET_FAILED_MSG_LEN
-    call fatal
 
-.setsockopt_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [setsockopt_failed_msg]
-    mov esi, SETSOCKOPT_FAILED_MSG_LEN
-    call fatal
-
-.bind_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [bind_failed_msg]
-    mov esi, BIND_FAILED_MSG_LEN
-    call fatal
-
-.listen_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [listen_failed_msg]
-    mov esi, LISTEN_FAILED_MSG_LEN
-    call fatal
+    add rsp, 8
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    ret
 
 ; bool has_header_end(const u8 *buf, u64 len)
 has_header_end:
