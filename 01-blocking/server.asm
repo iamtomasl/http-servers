@@ -1,5 +1,6 @@
 default rel
 
+SYS_READ       equ 0
 SYS_WRITE      equ 1
 SYS_CLOSE      equ 3
 SYS_SOCKET     equ 41
@@ -18,6 +19,9 @@ SO_REUSEADDR   equ 2
 SOMAXCONN      equ 4096
 
 PORT           equ 8080
+
+REQUEST_BUF_SIZE equ 4096
+HEADER_END     equ `\r\n\r\n`
 
 ; struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 padding[8]; }
 struc sockaddr_in
@@ -48,12 +52,16 @@ BIND_FAILED_MSG_LEN     equ $ - bind_failed_msg
 listen_failed_msg:      db "listen failed", 10
 LISTEN_FAILED_MSG_LEN   equ $ - listen_failed_msg
 
+section .bss
+
+request_buf: resb REQUEST_BUF_SIZE
+
 section .text
 
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket, r12 = connection socket
+;   rbx = listening socket, r12 = connection socket, r13 = bytes received
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -103,18 +111,39 @@ _start:
     test rax, rax
     js .accept_loop
     mov r12, rax
+    xor r13d, r13d
 
+.read_loop:
+    ; ssize_t read(int fd, void *buf, size_t count)
+    mov eax, SYS_READ
+    mov edi, r12d
+    lea rsi, [request_buf]
+    add rsi, r13
+    mov edx, REQUEST_BUF_SIZE
+    sub rdx, r13
+    syscall
+    test rax, rax
+    jle .close_connection
+    add r13, rax
+
+    ; bool has_header_end(const u8 *buf, u64 len)
+    lea rdi, [request_buf]
+    mov rsi, r13
+    call has_header_end
+    test al, al
+    jnz .request_complete
+    cmp r13, REQUEST_BUF_SIZE
+    jb .read_loop
+    jmp .close_connection
+
+.request_complete:
+.close_connection:
     ; int close(int fd)
     mov eax, SYS_CLOSE
     mov edi, r12d
     syscall
     jmp .accept_loop
     
-    ; noreturn void _exit(int status)
-    mov eax, SYS_EXIT_GROUP
-    xor edi, edi
-    syscall
-
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
     mov rdx, rax
@@ -142,6 +171,27 @@ _start:
     lea rdi, [listen_failed_msg]
     mov esi, LISTEN_FAILED_MSG_LEN
     call fatal
+
+; bool has_header_end(const u8 *buf, u64 len)
+has_header_end:
+    xor eax, eax
+    cmp rsi, 4
+    jb .done
+    lea rdx, [rdi + rsi - 3]
+
+.loop:
+    cmp dword [rdi], HEADER_END
+    je .found
+    inc rdi
+    cmp rdi, rdx
+    jb .loop
+    ret
+
+.found:
+    mov eax, 1
+
+.done:
+    ret
 
 ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
 fatal:
