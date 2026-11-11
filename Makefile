@@ -1,5 +1,5 @@
 ASM      := nasm
-ASMFLAGS := -f elf64 -g -F dwarf -w+all
+ASMFLAGS := -f elf64 -g -F dwarf -w+all -w-reloc-rel-dword
 LD       := ld
 LDFLAGS  := -pie -dynamic-linker /lib64/ld-linux-x86-64.so.2 -z noexecstack -z relro -z now
 
