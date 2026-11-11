@@ -1,7 +1,9 @@
 default rel
 
 SYS_WRITE      equ 1
+SYS_CLOSE      equ 3
 SYS_SOCKET     equ 41
+SYS_ACCEPT     equ 43
 SYS_BIND       equ 49
 SYS_LISTEN     equ 50
 SYS_SETSOCKOPT equ 54
@@ -51,7 +53,7 @@ section .text
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket
+;   rbx = listening socket, r12 = connection socket
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -90,6 +92,23 @@ _start:
     syscall
     test rax, rax
     js .listen_failed
+
+.accept_loop:
+    ; int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
+    mov eax, SYS_ACCEPT
+    mov edi, ebx
+    xor esi, esi
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .accept_loop
+    mov r12, rax
+
+    ; int close(int fd)
+    mov eax, SYS_CLOSE
+    mov edi, r12d
+    syscall
+    jmp .accept_loop
     
     ; noreturn void _exit(int status)
     mov eax, SYS_EXIT_GROUP
