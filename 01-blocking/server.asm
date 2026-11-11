@@ -5,6 +5,7 @@ SYS_WRITE      equ 1
 SYS_CLOSE      equ 3
 SYS_SOCKET     equ 41
 SYS_ACCEPT     equ 43
+SYS_SENDTO     equ 44
 SYS_BIND       equ 49
 SYS_LISTEN     equ 50
 SYS_SETSOCKOPT equ 54
@@ -17,6 +18,7 @@ SOCK_STREAM    equ 1
 SOL_SOCKET     equ 1
 SO_REUSEADDR   equ 2
 SOMAXCONN      equ 4096
+MSG_NOSIGNAL   equ 0x4000
 
 PORT           equ 8080
 
@@ -43,6 +45,22 @@ listen_addr:
 
 reuseaddr_on: dd 1
 
+response:
+    db `HTTP/1.1 200 OK\r\n`
+    db `Content-Type: text/plain\r\n`
+    db `Content-Length: `, '0' + RESPONSE_BODY_LEN / 10, '0' + RESPONSE_BODY_LEN % 10, `\r\n`
+    db `Connection: close\r\n`
+    db `\r\n`
+response_body:
+    db `Hello, world!\n`
+response_end:
+
+RESPONSE_LEN        equ response_end - response
+RESPONSE_BODY_LEN   equ response_end - response_body
+
+    times -(RESPONSE_BODY_LEN < 10) db 0
+    times -(RESPONSE_BODY_LEN > 99) db 0
+
 socket_failed_msg:      db "socket failed", 10
 SOCKET_FAILED_MSG_LEN   equ $ - socket_failed_msg
 setsockopt_failed_msg:  db "setsockopt failed", 10
@@ -62,6 +80,7 @@ global _start
 
 ; noreturn void _start(void)
 ;   rbx = listening socket, r12 = connection socket, r13 = bytes received
+;   r14 = bytes sent
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -137,6 +156,26 @@ _start:
     jmp .close_connection
 
 .request_complete:
+    xor r14d, r14d
+
+.send_loop:
+    ; ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)
+    mov eax, SYS_SENDTO
+    mov edi, r12d
+    lea rsi, [response]
+    add rsi, r14
+    mov edx, RESPONSE_LEN
+    sub rdx, r14
+    mov r10d, MSG_NOSIGNAL
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    test rax, rax
+    jle .close_connection
+    add r14, rax
+    cmp r14, RESPONSE_LEN
+    jb .send_loop
+    
 .close_connection:
     ; int close(int fd)
     mov eax, SYS_CLOSE
