@@ -3,6 +3,7 @@ default rel
 SYS_READ       equ 0
 SYS_WRITE      equ 1
 SYS_CLOSE      equ 3
+SYS_RT_SIGACTION equ 13
 SYS_SOCKET     equ 41
 SYS_ACCEPT     equ 43
 SYS_SENDTO     equ 44
@@ -13,6 +14,10 @@ SYS_FORK       equ 57
 SYS_EXIT_GROUP equ 231
 
 STDERR_FILENO  equ 2
+
+SIGCHLD        equ 17
+SIG_IGN        equ 1
+SIGSET_SIZE    equ 8
 
 AF_INET        equ 2
 SOCK_STREAM    equ 1
@@ -34,7 +39,24 @@ struc sockaddr_in
     .padding:       resb 8
 endstruc
 
+; struct kernel_sigaction { void *handler; u64 flags; void *restorer; u64 mask; }
+struc kernel_sigaction
+    .handler:       resq 1
+    .flags:         resq 1
+    .restorer:      resq 1
+    .mask:          resq 1
+endstruc
+
 section .rodata
+
+ignore_action:
+    istruc kernel_sigaction
+        at kernel_sigaction.handler,  dq SIG_IGN
+        at kernel_sigaction.flags,    dq 0
+        at kernel_sigaction.restorer, dq 0
+        at kernel_sigaction.mask,     dq 0
+    iend
+        
 
 listen_addr:
     istruc sockaddr_in
@@ -62,6 +84,8 @@ RESPONSE_BODY_LEN   equ response_end - response_body
     times -(RESPONSE_BODY_LEN < 10) db 0
     times -(RESPONSE_BODY_LEN > 99) db 0
 
+rt_sigaction_failed_msg: db "rt_sigaction failed", 10
+RT_SIGACTION_FAILED_MSG_LEN equ $ - rt_sigaction_failed_msg
 socket_failed_msg:      db "socket failed", 10
 SOCKET_FAILED_MSG_LEN   equ $ - socket_failed_msg
 setsockopt_failed_msg:  db "setsockopt failed", 10
@@ -82,6 +106,16 @@ global _start
 ; noreturn void _start(void)
 ;   rbx = listening socket, r12 = connection socket
 _start:
+    ; int rt_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact, size_t sigsetsize)
+    mov eax, SYS_RT_SIGACTION
+    mov edi, SIGCHLD
+    lea rsi, [ignore_action]
+    xor edx, edx
+    mov r10d, SIGSET_SIZE
+    syscall
+    test rax, rax
+    js .rt_sigaction_failed
+    
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
     mov edi, AF_INET
@@ -157,6 +191,13 @@ _start:
     mov eax, SYS_EXIT_GROUP
     xor edi, edi
     syscall
+
+.rt_sigaction_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [rt_sigaction_failed_msg]
+    mov esi, RT_SIGACTION_FAILED_MSG_LEN
+    call fatal
     
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
