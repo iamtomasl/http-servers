@@ -9,6 +9,7 @@ SYS_SENDTO     equ 44
 SYS_BIND       equ 49
 SYS_LISTEN     equ 50
 SYS_SETSOCKOPT equ 54
+SYS_FORK       equ 57
 SYS_EXIT_GROUP equ 231
 
 STDERR_FILENO  equ 2
@@ -79,7 +80,7 @@ section .text
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket
+;   rbx = listening socket, r12 = connection socket
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -128,11 +129,34 @@ _start:
     syscall
     test rax, rax
     js .accept_loop
+    mov r12, rax
+
+    ; pid_t fork(void)
+    mov eax, SYS_FORK
+    syscall
+    test rax, rax
+    jz .child
+
+    ; int close(int fd)
+    mov eax, SYS_CLOSE
+    mov edi, r12d
+    syscall
+    jmp .accept_loop
+
+.child:
+    ; int close(int fd)
+    mov eax, SYS_CLOSE
+    mov edi, ebx
+    syscall
 
     ; void handle_connection(i32 fd)
-    mov edi, eax
+    mov edi, r12d
     call handle_connection
-    jmp .accept_loop
+
+    ; noreturn void exit_group(int status)
+    mov eax, SYS_EXIT_GROUP
+    xor edi, edi
+    syscall
     
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
