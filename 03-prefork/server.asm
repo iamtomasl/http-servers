@@ -1,33 +1,39 @@
 default rel
 
-SYS_READ       equ 0
-SYS_WRITE      equ 1
-SYS_CLOSE      equ 3
-SYS_SOCKET     equ 41
-SYS_ACCEPT     equ 43
-SYS_SENDTO     equ 44
-SYS_BIND       equ 49
-SYS_LISTEN     equ 50
-SYS_SETSOCKOPT equ 54
-SYS_FORK       equ 57
-SYS_WAIT4      equ 61
-SYS_EXIT_GROUP equ 231
+SYS_READ        equ 0
+SYS_WRITE       equ 1
+SYS_CLOSE       equ 3
+SYS_GETPID      equ 39
+SYS_SOCKET      equ 41
+SYS_ACCEPT      equ 43
+SYS_SENDTO      equ 44
+SYS_BIND        equ 49
+SYS_LISTEN      equ 50
+SYS_SETSOCKOPT  equ 54
+SYS_FORK        equ 57
+SYS_WAIT4       equ 61
+SYS_GETPPID     equ 110
+SYS_PRCTL       equ 157
+SYS_EXIT_GROUP  equ 231
 
-STDERR_FILENO  equ 2
+STDERR_FILENO   equ 2
 
-AF_INET        equ 2
-SOCK_STREAM    equ 1
-SOL_SOCKET     equ 1
-SO_REUSEADDR   equ 2
-SOMAXCONN      equ 4096
-MSG_NOSIGNAL   equ 0x4000
+SIGTERM         equ 15
+PR_SET_PDEATHSIG equ 1
 
-PORT           equ 8080
+AF_INET         equ 2
+SOCK_STREAM     equ 1
+SOL_SOCKET      equ 1
+SO_REUSEADDR    equ 2
+SOMAXCONN       equ 4096
+MSG_NOSIGNAL    equ 0x4000
 
-WORKER_COUNT   equ 16
+PORT            equ 8080
+
+WORKER_COUNT    equ 16
 
 REQUEST_BUF_SIZE equ 4096
-HEADER_END     equ `\r\n\r\n`
+HEADER_END      equ `\r\n\r\n`
 
 ; struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 padding[8]; }
 struc sockaddr_in
@@ -77,6 +83,8 @@ fork_failed_msg:        db "fork failed", 10
 FORK_FAILED_MSG_LEN     equ $ - fork_failed_msg
 wait4_failed_msg:       db "wait4 failed", 10
 WAIT4_FAILED_MSG_LEN    equ $ - wait4_failed_msg
+prctl_failed_msg:       db "prctl failed", 10
+PRCTL_FAILED_MSG_LEN    equ $ - prctl_failed_msg
 
 section .bss
 
@@ -87,8 +95,13 @@ section .text
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket, r12 = workers left to spawn
+;   rbx = listening socket, r12 = workers left to spawn, r13 = own pid
 _start:
+    ; pid_t getpid(void)
+    mov eax, SYS_GETPID
+    syscall
+    mov r13, rax
+    
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
     mov edi, AF_INET
@@ -158,7 +171,8 @@ _start:
     jmp .wait_loop
 
 .child:
-    ; noreturn void worker(i32 listen_fd)
+    ; noreturn void worker(i32 listen_fd, i32 parent_pid)
+    mov esi, r13d
     mov edi, ebx
     call worker
     
@@ -204,12 +218,30 @@ _start:
     mov esi, WAIT4_FAILED_MSG_LEN
     call fatal
 
-; noreturn void worker(i32 listen_fd)
-;   rbx = listening socket
+; noreturn void worker(i32 listen_fd, i32 parent_pid)
+;   rbx = listening socket, r12 = parent pid
 worker:
     push rbp
     mov rbp, rsp
     mov ebx, edi
+    mov r12d, esi
+
+    ; int prctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5)
+    mov eax, SYS_PRCTL
+    mov edi, PR_SET_PDEATHSIG
+    mov esi, SIGTERM
+    xor edx, edx
+    xor r10d, r10d
+    xor r8d, r8d
+    syscall
+    test rax, rax
+    js .prctl_failed
+
+    ; pid_t getppid(void)
+    mov eax, SYS_GETPPID
+    syscall
+    cmp eax, r12d
+    jne .parent_gone
     
 .accept_loop:
     ; int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
@@ -225,6 +257,19 @@ worker:
     mov edi, eax
     call handle_connection
     jmp .accept_loop
+
+.parent_gone:
+    ; noreturn void exit_group(int status)
+    mov eax, SYS_EXIT_GROUP
+    xor edi, edi
+    syscall
+
+.prctl_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [prctl_failed_msg]
+    mov esi, PRCTL_FAILED_MSG_LEN
+    call fatal
 
 ; void handle_connection(i32 fd)
 ;   r12 = connection socket, r13 = bytes received, r14 = bytes sent
