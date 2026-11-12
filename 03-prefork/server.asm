@@ -149,6 +149,12 @@ _start:
     syscall
     test rax, rax
     js .wait4_failed
+
+    ; pid_t fork(void)
+    mov eax, SYS_FORK
+    syscall
+    test rax, rax
+    jz .child
     jmp .wait_loop
 
 .child:
