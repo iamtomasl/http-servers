@@ -4,6 +4,7 @@ SYS_READ        equ 0
 SYS_WRITE       equ 1
 SYS_CLOSE       equ 3
 SYS_MMAP        equ 9
+SYS_MPROTECT    equ 10
 SYS_MUNMAP      equ 11
 SYS_SOCKET      equ 41
 SYS_ACCEPT      equ 43
@@ -17,6 +18,7 @@ SYS_CLONE3      equ 435
 
 STDERR_FILENO   equ 2
 
+PROT_NONE       equ 0x0
 PROT_READ       equ 0x1
 PROT_WRITE      equ 0x2
 MAP_PRIVATE     equ 0x02
@@ -43,6 +45,8 @@ REQUEST_BUF_SIZE equ 4096
 HEADER_END      equ `\r\n\r\n`
 
 STACK_SIZE      equ 65536
+GUARD_SIZE      equ 4096
+STACK_MAPPING_SIZE equ GUARD_SIZE + STACK_SIZE
 
 ; struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 padding[8]; }
 struc sockaddr_in
@@ -112,7 +116,7 @@ thread_args:
         at clone_args.parent_tid,   dq 0
         at clone_args.exit_signal,  dq 0
         at clone_args.stack,        dq 0
-        at clone_args.stack_size,   dq STACK_SIZE
+        at clone_args.stack_size,   dq STACK_MAPPING_SIZE
         at clone_args.tls,          dq 0
     iend
 
@@ -178,7 +182,7 @@ _start:
     ; void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
     mov eax, SYS_MMAP
     xor edi, edi
-    mov esi, STACK_SIZE
+    mov esi, STACK_MAPPING_SIZE
     mov edx, PROT_READ | PROT_WRITE
     mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
     mov r8d, -1
@@ -187,6 +191,15 @@ _start:
     cmp rax, -4095
     jae .close_connection
     mov r13, rax
+
+    ; int mprotect(void *addr, size_t len, int prot)
+    mov eax, SYS_MPROTECT
+    mov rdi, r13
+    mov esi, GUARD_SIZE
+    mov edx, PROT_NONE
+    syscall
+    test rax, rax
+    js .unmap_stack
 
     ; long clone3(struct clone_args *cl_args, size_t size)
     mov [thread_args + clone_args.stack], r13
@@ -198,6 +211,7 @@ _start:
     jz .thread
     jns .accept_loop
 
+.unmap_stack:
     ; int munmap(void *addr, size_t length)
     mov eax, SYS_MUNMAP
     mov rdi, r13
