@@ -95,10 +95,6 @@ BIND_FAILED_MSG_LEN     equ $ - bind_failed_msg
 listen_failed_msg:      db "listen failed", 10
 LISTEN_FAILED_MSG_LEN   equ $ - listen_failed_msg
 
-section .bss
-
-request_buf: resb REQUEST_BUF_SIZE
-
 section .text
 
 global _start
@@ -235,7 +231,7 @@ handle_connection:
     push r12
     push r13
     push r14
-    sub rsp, 8
+    sub rsp, REQUEST_BUF_SIZE + 8
 
     mov r12d, edi
     xor r13d, r13d
@@ -244,8 +240,7 @@ handle_connection:
     ; ssize_t read(int fd, void *buf, size_t count)
     mov eax, SYS_READ
     mov edi, r12d
-    lea rsi, [request_buf]
-    add rsi, r13
+    lea rsi, [rsp + r13]
     mov edx, REQUEST_BUF_SIZE
     sub rdx, r13
     syscall
@@ -254,7 +249,7 @@ handle_connection:
     add r13, rax
 
     ; bool has_header_end(const u8 *buf, u64 len)
-    lea rdi, [request_buf]
+    mov rdi, rsp
     mov rsi, r13
     call has_header_end
     test al, al
@@ -290,7 +285,7 @@ handle_connection:
     mov edi, r12d
     syscall
 
-    add rsp, 8
+    add rsp, REQUEST_BUF_SIZE + 8
     pop r14
     pop r13
     pop r12
