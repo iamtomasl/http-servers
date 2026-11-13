@@ -216,6 +216,12 @@ _start:
     mov edi, r12d
     call handle_connection
 
+    ; int munmap(void *addr, size_t length)
+    mov eax, SYS_MUNMAP
+    mov rdi, r13
+    mov esi, STACK_SIZE
+    syscall
+
     ; noreturn void exit(int status)
     mov eax, SYS_EXIT
     xor edi, edi
