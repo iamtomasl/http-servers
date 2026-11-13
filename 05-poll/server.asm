@@ -1,29 +1,40 @@
 default rel
 
-SYS_READ       equ 0
-SYS_WRITE      equ 1
-SYS_CLOSE      equ 3
-SYS_SOCKET     equ 41
-SYS_ACCEPT     equ 43
-SYS_SENDTO     equ 44
-SYS_BIND       equ 49
-SYS_LISTEN     equ 50
-SYS_SETSOCKOPT equ 54
-SYS_EXIT_GROUP equ 231
+SYS_READ        equ 0
+SYS_WRITE       equ 1
+SYS_CLOSE       equ 3
+SYS_POLL        equ 7
+SYS_SOCKET      equ 41
+SYS_SENDTO      equ 44
+SYS_BIND        equ 49
+SYS_LISTEN      equ 50
+SYS_SETSOCKOPT  equ 54
+SYS_EXIT_GROUP  equ 231
+SYS_ACCEPT4     equ 288
 
-STDERR_FILENO  equ 2
+STDERR_FILENO   equ 2
 
-AF_INET        equ 2
-SOCK_STREAM    equ 1
-SOL_SOCKET     equ 1
-SO_REUSEADDR   equ 2
-SOMAXCONN      equ 4096
-MSG_NOSIGNAL   equ 0x4000
+AF_INET         equ 2
+SOCK_STREAM     equ 1
+SOCK_NONBLOCK   equ 0x800
+SOL_SOCKET      equ 1
+SO_REUSEADDR    equ 2
+SOMAXCONN       equ 4096
+MSG_NOSIGNAL    equ 0x4000
 
-PORT           equ 8080
+POLLIN          equ 0x0001
+
+PORT            equ 8080
 
 REQUEST_BUF_SIZE equ 4096
-HEADER_END     equ `\r\n\r\n`
+HEADER_END      equ `\r\n\r\n`
+
+; struct pollfd { i32 fd; i16 events; i16 revents; }
+struc pollfd
+    .fd:            resd 1
+    .events:        resw 1
+    .revents:       resw 1
+endstruc
 
 ; struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 padding[8]; }
 struc sockaddr_in
@@ -69,6 +80,17 @@ bind_failed_msg:        db "bind failed", 10
 BIND_FAILED_MSG_LEN     equ $ - bind_failed_msg
 listen_failed_msg:      db "listen failed", 10
 LISTEN_FAILED_MSG_LEN   equ $ - listen_failed_msg
+poll_failed_msg:      db "poll failed", 10
+POLL_FAILED_MSG_LEN   equ $ - poll_failed_msg
+
+section .data
+
+listen_pollfd:
+    istruc pollfd
+        at pollfd.fd,       dd -1
+        at pollfd.events,   dw POLLIN
+        at pollfd.revents,  dw 0
+    iend
 
 section .bss
 
@@ -84,12 +106,13 @@ _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
     mov edi, AF_INET
-    mov esi, SOCK_STREAM
+    mov esi, SOCK_STREAM | SOCK_NONBLOCK
     xor edx, edx
     syscall
     test rax, rax
     js .socket_failed
     mov rbx, rax
+    mov [listen_pollfd + pollfd.fd], eax
 
     ; int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen)
     mov eax, SYS_SETSOCKOPT
@@ -119,15 +142,26 @@ _start:
     test rax, rax
     js .listen_failed
 
+.poll_loop:
+    ; int poll(struct pollfd *fds, nfds_t nfds, int timeout)
+    mov eax, SYS_POLL
+    lea rdi, [listen_pollfd]
+    mov esi, 1
+    mov edx, -1
+    syscall
+    test rax, rax
+    js .poll_failed
+
 .accept_loop:
-    ; int accept(int sockfd, struct sockaddr *addr, socklen_t *addrlen)
-    mov eax, SYS_ACCEPT
+    ; int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
+    mov eax, SYS_ACCEPT4
     mov edi, ebx
     xor esi, esi
     xor edx, edx
+    xor r10d, r10d
     syscall
     test rax, rax
-    js .accept_loop
+    js .poll_loop
 
     ; void handle_connection(i32 fd)
     mov edi, eax
@@ -160,6 +194,13 @@ _start:
     mov rdx, rax
     lea rdi, [listen_failed_msg]
     mov esi, LISTEN_FAILED_MSG_LEN
+    call fatal
+
+.poll_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [poll_failed_msg]
+    mov esi, POLL_FAILED_MSG_LEN
     call fatal
 
 ; void handle_connection(i32 fd)
