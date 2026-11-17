@@ -24,7 +24,11 @@ MSG_NOSIGNAL    equ 0x4000
 
 POLLIN          equ 0x0001
 
+EAGAIN          equ 11
+
 PORT            equ 8080
+
+MAX_FDS         equ 1024
 
 REQUEST_BUF_SIZE equ 4096
 HEADER_END      equ `\r\n\r\n`
@@ -34,6 +38,12 @@ struc pollfd
     .fd:            resd 1
     .events:        resw 1
     .revents:       resw 1
+endstruc
+
+; struct conn { u64 received; u8 buf[4096]; }
+struc conn
+    .received:      resq 1
+    .buf:           resb REQUEST_BUF_SIZE
 endstruc
 
 ; struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 padding[8]; }
@@ -48,13 +58,13 @@ section .rodata
 
 listen_addr:
     istruc sockaddr_in
-        at sockaddr_in.sin_family, dw AF_INET
-        at sockaddr_in.sin_port,   db  PORT >> 8, PORT & 0xFF
-        at sockaddr_in.sin_addr,   db 127, 0, 0, 1
-        at sockaddr_in.padding,    times 8 db 0
+        at sockaddr_in.sin_family,  dw AF_INET
+        at sockaddr_in.sin_port,    db PORT >> 8, PORT & 0xFF
+        at sockaddr_in.sin_addr,    db 127, 0, 0, 1
+        at sockaddr_in.padding,     times 8 db 0
     iend
 
-reuseaddr_on: dd 1
+reuseaddr_on:   dd 1
 
 response:
     db `HTTP/1.1 200 OK\r\n`
@@ -80,28 +90,20 @@ bind_failed_msg:        db "bind failed", 10
 BIND_FAILED_MSG_LEN     equ $ - bind_failed_msg
 listen_failed_msg:      db "listen failed", 10
 LISTEN_FAILED_MSG_LEN   equ $ - listen_failed_msg
-poll_failed_msg:      db "poll failed", 10
-POLL_FAILED_MSG_LEN   equ $ - poll_failed_msg
-
-section .data
-
-listen_pollfd:
-    istruc pollfd
-        at pollfd.fd,       dd -1
-        at pollfd.events,   dw POLLIN
-        at pollfd.revents,  dw 0
-    iend
+poll_failed_msg:        db "poll failed", 10
+POLL_FAILED_MSG_LEN     equ $ - poll_failed_msg
 
 section .bss
 
-request_buf: resb REQUEST_BUF_SIZE
+pollfds:        resb MAX_FDS * pollfd_size
+conns:          resb MAX_FDS * conn_size
 
 section .text
 
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket
+;   rbx = listening socket, r12 = pollfd count, r13 = pollfd index
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -112,7 +114,6 @@ _start:
     test rax, rax
     js .socket_failed
     mov rbx, rax
-    mov [listen_pollfd + pollfd.fd], eax
 
     ; int setsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen)
     mov eax, SYS_SETSOCKOPT
@@ -142,15 +143,23 @@ _start:
     test rax, rax
     js .listen_failed
 
+    ; make the listening socket the first pollfd
+    mov [pollfds + pollfd.fd], ebx
+    mov word [pollfds + pollfd.events], POLLIN
+    mov r12d, 1
+
 .poll_loop:
     ; int poll(struct pollfd *fds, nfds_t nfds, int timeout)
     mov eax, SYS_POLL
-    lea rdi, [listen_pollfd]
-    mov esi, 1
+    lea rdi, [pollfds]
+    mov rsi, r12
     mov edx, -1
     syscall
     test rax, rax
     js .poll_failed
+
+    cmp word [pollfds + pollfd.events], 0
+    je .scan_connections
 
 .accept_loop:
     ; int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
@@ -158,15 +167,62 @@ _start:
     mov edi, ebx
     xor esi, esi
     xor edx, edx
-    xor r10d, r10d
+    mov r10d, SOCK_NONBLOCK
     syscall
     test rax, rax
-    js .poll_loop
+    js .scan_connections
+    cmp eax, MAX_FDS
+    jae .reject_connection
 
-    ; void handle_connection(i32 fd)
-    mov edi, eax
-    call handle_connection
+    ; append the connection to the connection and pollfd tables
+    imul ecx, eax, conn_size
+    lea rdx, [conns]
+    mov qword [rdx + rcx + conn.received], 0
+    lea rdx, [pollfds]
+    mov [rdx + r12 * pollfd_size + pollfd.fd], eax
+    mov word [rdx + r12 * pollfd_size + pollfd.events], POLLIN
+    mov word [rdx + r12 * pollfd_size + pollfd.revents], 0
+    inc r12
     jmp .accept_loop
+
+.reject_connection:
+    ; int close(int fd)
+    mov edi, eax
+    mov eax, SYS_CLOSE
+    syscall
+    jmp .accept_loop
+
+.scan_connections:
+    mov r13d, 1
+
+.scan_loop:
+    cmp r13, r12
+    jae .poll_loop
+    lea rdx, [pollfds]
+    cmp word [rdx + r13 * pollfd_size + pollfd.revents], 0
+    je .next_entry
+
+    ; bool on_readable(i32 fd)
+    mov edi, [rdx + r13 * pollfd_size + pollfd.fd]
+    call on_readable
+    test al, al
+    jz .next_entry
+
+    ; int close(int fd)
+    lea rdx, [pollfds]
+    mov eax, SYS_CLOSE
+    mov edi, [rdx + r13 * pollfd_size + pollfd.fd]
+    syscall
+
+    ; move the last pollfd into the closed connection's slot
+    dec r12
+    mov rax, [rdx + r12 * pollfd_size]
+    mov [rdx + r13 * pollfd_size], rax
+    jmp .scan_loop
+
+.next_entry:
+    inc r13
+    jmp .scan_loop
     
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
@@ -203,71 +259,62 @@ _start:
     mov esi, POLL_FAILED_MSG_LEN
     call fatal
 
-; void handle_connection(i32 fd)
-;   r12 = connection socket, r13 = bytes received, r14 = bytes sent
-handle_connection:
+; bool on_readable(i32 fd)
+;   r12 = connection socket, r13 = connection state
+on_readable:
     push rbp
     mov rbp, rsp
     push r12
     push r13
-    push r14
-    sub rsp, 8
 
     mov r12d, edi
-    xor r13d, r13d
+    imul r13d, edi, conn_size
+    lea rax, [conns]
+    add r13, rax
 
-.read_loop:
     ; ssize_t read(int fd, void *buf, size_t count)
     mov eax, SYS_READ
     mov edi, r12d
-    lea rsi, [request_buf]
-    add rsi, r13
+    lea rsi, [r13 + conn.buf]
+    add rsi, [r13 + conn.received]
     mov edx, REQUEST_BUF_SIZE
-    sub rdx, r13
+    sub rdx, [r13 + conn.received]
     syscall
+    cmp rax, -EAGAIN
+    je .keep_open
     test rax, rax
-    jle .close_connection
-    add r13, rax
+    jle .finished
+    add [r13 + conn.received], rax
 
     ; bool has_header_end(const u8 *buf, u64 len)
-    lea rdi, [request_buf]
-    mov rsi, r13
+    lea rdi, [r13 + conn.buf]
+    mov rsi, [r13 + conn.received]
     call has_header_end
     test al, al
-    jnz .request_complete
-    cmp r13, REQUEST_BUF_SIZE
-    jb .read_loop
-    jmp .close_connection
+    jnz .send_response
+    cmp qword [r13 + conn.received], REQUEST_BUF_SIZE
+    jb .keep_open
+    jmp .finished
 
-.request_complete:
-    xor r14d, r14d
-
-.send_loop:
+.send_response:
     ; ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)
     mov eax, SYS_SENDTO
     mov edi, r12d
     lea rsi, [response]
-    add rsi, r14
     mov edx, RESPONSE_LEN
-    sub rdx, r14
     mov r10d, MSG_NOSIGNAL
     xor r8d, r8d
     xor r9d, r9d
     syscall
-    test rax, rax
-    jle .close_connection
-    add r14, rax
-    cmp r14, RESPONSE_LEN
-    jb .send_loop
-    
-.close_connection:
-    ; int close(int fd)
-    mov eax, SYS_CLOSE
-    mov edi, r12d
-    syscall
 
-    add rsp, 8
-    pop r14
+.finished:
+    mov eax, 1
+    jmp .return
+
+.keep_open:
+    xor eax, eax
+
+.return:
     pop r13
     pop r12
     pop rbp
