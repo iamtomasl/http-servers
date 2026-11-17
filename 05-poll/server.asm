@@ -26,6 +26,7 @@ POLLIN          equ 0x0001
 POLLOUT         equ 0x0004
 
 EAGAIN          equ 11
+EMFILE          equ 24
 
 PORT            equ 8080
 
@@ -171,6 +172,8 @@ _start:
     xor edx, edx
     mov r10d, SOCK_NONBLOCK
     syscall
+    cmp rax, -EMFILE
+    je .disable_listener
     test rax, rax
     js .scan_connections
     cmp eax, MAX_FDS
@@ -193,6 +196,10 @@ _start:
     mov eax, SYS_CLOSE
     syscall
     jmp .accept_loop
+
+.disable_listener:
+    not dword [pollfds + pollfd.fd]
+    jmp .scan_connections
 
 .scan_connections:
     mov r13d, 1
@@ -229,6 +236,11 @@ _start:
     dec r12
     mov rax, [rdx + r12 * pollfd_size]
     mov [rdx + r13 * pollfd_size], rax
+
+    ; re-enable the listener if it was disabled for lack of fds
+    cmp dword [pollfds + pollfd.fd], 0
+    jge .scan_loop
+    not dword [pollfds + pollfd.fd]
     jmp .scan_loop
 
 .next_entry:
