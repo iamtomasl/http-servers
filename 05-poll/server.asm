@@ -23,6 +23,7 @@ SOMAXCONN       equ 4096
 MSG_NOSIGNAL    equ 0x4000
 
 POLLIN          equ 0x0001
+POLLOUT         equ 0x0004
 
 EAGAIN          equ 11
 
@@ -40,9 +41,10 @@ struc pollfd
     .revents:       resw 1
 endstruc
 
-; struct conn { u64 received; u8 buf[4096]; }
+; struct conn { u64 received; u64 sent; u8 buf[4096]; }
 struc conn
     .received:      resq 1
+    .sent:          resq 1
     .buf:           resb REQUEST_BUF_SIZE
 endstruc
 
@@ -158,7 +160,7 @@ _start:
     test rax, rax
     js .poll_failed
 
-    cmp word [pollfds + pollfd.events], 0
+    cmp word [pollfds + pollfd.revents], 0
     je .scan_connections
 
 .accept_loop:
@@ -198,13 +200,22 @@ _start:
 .scan_loop:
     cmp r13, r12
     jae .poll_loop
-    lea rdx, [pollfds]
-    cmp word [rdx + r13 * pollfd_size + pollfd.revents], 0
+    lea rdi, [pollfds]
+    lea rdi, [rdi + r13 * pollfd_size]
+    cmp word [rdi + pollfd.revents], 0
     je .next_entry
+    cmp word [rdi + pollfd.events], POLLOUT
+    je .writable
 
-    ; bool on_readable(i32 fd)
-    mov edi, [rdx + r13 * pollfd_size + pollfd.fd]
+    ; bool on_readable(struct pollfd *entry)
     call on_readable
+    jmp .handled
+
+.writable:
+    ; bool on_writable(struct pollfd *entry)
+    call on_writable
+
+.handled:
     test al, al
     jz .next_entry
 
@@ -259,16 +270,19 @@ _start:
     mov esi, POLL_FAILED_MSG_LEN
     call fatal
 
-; bool on_readable(i32 fd)
-;   r12 = connection socket, r13 = connection state
+; bool on_readable(struct pollfd *entry)
+;   rbx = pollfd entry, r12 = connection socket, r13 = connection state
 on_readable:
     push rbp
     mov rbp, rsp
+    push rbx
     push r12
     push r13
+    sub rsp, 8
 
-    mov r12d, edi
-    imul r13d, edi, conn_size
+    mov rbx, rdi
+    mov r12d, [rbx + pollfd.fd]
+    imul r13d, r12d, conn_size
     lea rax, [conns]
     add r13, rax
 
@@ -291,21 +305,22 @@ on_readable:
     mov rsi, [r13 + conn.received]
     call has_header_end
     test al, al
-    jnz .send_response
+    jnz .request_complete
     cmp qword [r13 + conn.received], REQUEST_BUF_SIZE
     jb .keep_open
     jmp .finished
 
-.send_response:
-    ; ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)
-    mov eax, SYS_SENDTO
+.request_complete:
+    mov qword [r13 + conn.sent], 0
+
+    ; bool send_response(i32 fd, struct conn *conn)
+    mov rsi, r13
     mov edi, r12d
-    lea rsi, [response]
-    mov edx, RESPONSE_LEN
-    mov r10d, MSG_NOSIGNAL
-    xor r8d, r8d
-    xor r9d, r9d
-    syscall
+    call send_response
+    test al, al
+    jnz .finished
+    mov word [rbx + pollfd.events], POLLOUT
+    jmp .keep_open
 
 .finished:
     mov eax, 1
@@ -315,11 +330,57 @@ on_readable:
     xor eax, eax
 
 .return:
+    add rsp, 8
     pop r13
     pop r12
+    pop rbx
     pop rbp
     ret
 
+; bool on_writable(struct pollfd *entry)
+on_writable:
+    ; bool send_response(i32 fd, struct conn *conn)
+    mov edi, [rdi + pollfd.fd]
+    imul esi, edi, conn_size
+    lea rax, [conns]
+    add rsi, rax
+    jmp send_response
+
+; bool send_response(i32 fd, struct conn *conn)
+;   rbx = connection state
+send_response:
+    push rbx
+    mov rbx, rsi
+
+.send_loop:
+    ; ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)
+    mov eax, SYS_SENDTO
+    lea rsi, [response]
+    add rsi, [rbx + conn.sent]
+    mov edx, RESPONSE_LEN
+    sub rdx, [rbx + conn.sent]
+    mov r10d, MSG_NOSIGNAL
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp eax, -EAGAIN
+    je .would_block
+    test rax, rax
+    jle .done
+    add [rbx + conn.sent], rax
+    cmp qword [rbx + conn.sent], RESPONSE_LEN
+    jb .send_loop
+
+.done:
+    mov eax, 1
+    pop rbx
+    ret
+
+.would_block:
+    xor eax, eax
+    pop rbx
+    ret
+    
 ; bool has_header_end(const u8 *buf, u64 len)
 has_header_end:
     xor eax, eax
