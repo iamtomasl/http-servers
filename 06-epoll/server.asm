@@ -3,14 +3,16 @@ default rel
 SYS_READ        equ 0
 SYS_WRITE       equ 1
 SYS_CLOSE       equ 3
-SYS_POLL        equ 7
 SYS_SOCKET      equ 41
 SYS_SENDTO      equ 44
 SYS_BIND        equ 49
 SYS_LISTEN      equ 50
 SYS_SETSOCKOPT  equ 54
 SYS_EXIT_GROUP  equ 231
+SYS_EPOLL_WAIT  equ 232
+SYS_EPOLL_CTL   equ 233
 SYS_ACCEPT4     equ 288
+SYS_EPOLL_CREATE1 equ 291
 
 STDERR_FILENO   equ 2
 
@@ -22,30 +24,33 @@ SO_REUSEADDR    equ 2
 SOMAXCONN       equ 4096
 MSG_NOSIGNAL    equ 0x4000
 
-POLLIN          equ 0x0001
-POLLOUT         equ 0x0004
+EPOLL_CTL_ADD   equ 1
+EPOLL_CTL_MOD   equ 3
+EPOLLIN         equ 0x0001
+EPOLLOUT        equ 0x0004
 
 EAGAIN          equ 11
-EMFILE          equ 24
 
 PORT            equ 8080
 
 MAX_FDS         equ 1024
+MAX_EVENTS      equ 64
 
 REQUEST_BUF_SIZE equ 4096
 HEADER_END      equ `\r\n\r\n`
 
-; struct pollfd { i32 fd; i16 events; i16 revents; }
-struc pollfd
-    .fd:            resd 1
-    .events:        resw 1
-    .revents:       resw 1
+; struct epoll_event { u32 events; u64 data; } (packed on x86-64)
+struc epoll_event
+    .events:        resd 1
+    .data:          resq 1
 endstruc
 
-; struct conn { u64 received; u64 sent; u8 buf[4096]; }
+; struct conn { u64 received; u64 sent; u32 events; u32 padding; u8 buf[4096]; }
 struc conn
     .received:      resq 1
     .sent:          resq 1
+    .events:        resd 1
+    .padding:       resd 1
     .buf:           resb REQUEST_BUF_SIZE
 endstruc
 
@@ -93,12 +98,17 @@ bind_failed_msg:        db "bind failed", 10
 BIND_FAILED_MSG_LEN     equ $ - bind_failed_msg
 listen_failed_msg:      db "listen failed", 10
 LISTEN_FAILED_MSG_LEN   equ $ - listen_failed_msg
-poll_failed_msg:        db "poll failed", 10
-POLL_FAILED_MSG_LEN     equ $ - poll_failed_msg
+epoll_create1_failed_msg: db "epoll_create1 failed", 10
+EPOLL_CREATE1_FAILED_MSG_LEN equ $ - epoll_create1_failed_msg
+epoll_ctl_failed_msg:   db "epoll_ctl failed", 10
+EPOLL_CTL_FAILED_MSG_LEN equ $ - epoll_ctl_failed_msg
+epoll_wait_failed_msg:  db "epoll_wait failed", 10
+EPOLL_WAIT_FAILED_MSG_LEN equ $ - epoll_wait_failed_msg
 
 section .bss
 
-pollfds:        resb MAX_FDS * pollfd_size
+ready_events:   resb MAX_EVENTS * epoll_event_size
+new_event:      resb epoll_event_size
 conns:          resb MAX_FDS * conn_size
 
 section .text
@@ -106,7 +116,8 @@ section .text
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket, r12 = pollfd count, r13 = pollfd index
+;   rbx = listening socket, r12 = epoll instance, r13 = ready event count
+;   r14 = ready event index, r15 = current fd
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
@@ -146,23 +157,92 @@ _start:
     test rax, rax
     js .listen_failed
 
-    ; make the listening socket the first pollfd
-    mov [pollfds + pollfd.fd], ebx
-    mov word [pollfds + pollfd.events], POLLIN
-    mov r12d, 1
-
-.poll_loop:
-    ; int poll(struct pollfd *fds, nfds_t nfds, int timeout)
-    mov eax, SYS_POLL
-    lea rdi, [pollfds]
-    mov rsi, r12
-    mov edx, -1
+    ; int epoll_create1(int flags)
+    mov eax, SYS_EPOLL_CREATE1
+    xor edi, edi
     syscall
     test rax, rax
-    js .poll_failed
+    js .epoll_create1_failed
+    mov r12, rax
 
-    cmp word [pollfds + pollfd.revents], 0
-    je .scan_connections
+    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+    mov dword [new_event + epoll_event.events], EPOLLIN
+    mov [new_event + epoll_event.data], rbx
+    mov eax, SYS_EPOLL_CTL
+    mov edi, r12d
+    mov esi, EPOLL_CTL_ADD
+    mov edx, ebx
+    lea r10, [new_event]
+    syscall
+    test rax, rax
+    js .epoll_ctl_failed
+
+.wait_loop:
+    ; int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
+    mov eax, SYS_EPOLL_WAIT
+    mov edi, r12d
+    lea rsi, [ready_events]
+    mov edx, MAX_EVENTS
+    mov r10d, -1
+    syscall
+    test rax, rax
+    js .epoll_wait_failed
+    mov r13, rax
+    xor r14d, r14d
+
+.event_loop:
+    cmp r14, r13
+    jae .wait_loop
+    imul eax, r14d, epoll_event_size
+    lea rdx, [ready_events]
+    mov r15, [rdx + rax + epoll_event.data]
+    inc r14
+    cmp r15, rbx
+    je .accept_loop
+
+    ; dispatch on what the connection is waiting for
+    imul eax, r15d, conn_size
+    lea rdx, [conns]
+    cmp dword [rdx + rax + conn.events], EPOLLOUT
+    je .writable
+
+    ; u32 on_readable(i32 fd)
+    mov edi, r15d
+    call on_readable
+    jmp .handled
+
+.writable:
+    ; u32 on_writable(i32 fd)
+    mov edi, r15d
+    call on_writable
+
+.handled:
+    test eax, eax
+    jz .close_connection
+    imul ecx, r15d, conn_size
+    lea rdx, [conns]
+    cmp [rdx + rcx + conn.events], eax
+    je .event_loop
+    mov [rdx + rcx + conn.events], eax
+
+    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+    mov [new_event + epoll_event.events], eax
+    mov [new_event + epoll_event.data], r15
+    mov eax, SYS_EPOLL_CTL
+    mov edi, r12d
+    mov esi, EPOLL_CTL_MOD
+    mov edx, r15d
+    lea r10, [new_event]
+    syscall
+    test rax, rax
+    jns .event_loop
+
+.close_connection:
+    ; int close(int fd)
+    mov eax, SYS_CLOSE
+    mov edi, r15d
+    syscall
+    jmp .event_loop
 
 .accept_loop:
     ; int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
@@ -172,81 +252,37 @@ _start:
     xor edx, edx
     mov r10d, SOCK_NONBLOCK
     syscall
-    cmp rax, -EMFILE
-    je .disable_listener
     test rax, rax
-    js .scan_connections
-    cmp eax, MAX_FDS
-    jae .reject_connection
+    js .event_loop
+    mov r15, rax
+    cmp r15d, MAX_FDS
+    jae .drop_connection
 
-    ; append the connection to the connection and pollfd tables
-    imul ecx, eax, conn_size
+    ; start the connection in the reading state
+    imul ecx, r15d, conn_size
     lea rdx, [conns]
     mov qword [rdx + rcx + conn.received], 0
-    lea rdx, [pollfds]
-    mov [rdx + r12 * pollfd_size + pollfd.fd], eax
-    mov word [rdx + r12 * pollfd_size + pollfd.events], POLLIN
-    mov word [rdx + r12 * pollfd_size + pollfd.revents], 0
-    inc r12
-    jmp .accept_loop
+    mov qword [rdx + rcx + conn.events], EPOLLIN
 
-.reject_connection:
+    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+    mov dword [new_event + epoll_event.events], EPOLLIN
+    mov [new_event + epoll_event.data], r15
+    mov eax, SYS_EPOLL_CTL
+    mov edi, r12d
+    mov esi, EPOLL_CTL_ADD
+    mov edx, r15d
+    lea r10, [new_event]
+    syscall
+    test rax, rax
+    jns .accept_loop
+
+.drop_connection:
     ; int close(int fd)
-    mov edi, eax
     mov eax, SYS_CLOSE
+    mov edi, r15d
     syscall
     jmp .accept_loop
 
-.disable_listener:
-    not dword [pollfds + pollfd.fd]
-    jmp .scan_connections
-
-.scan_connections:
-    mov r13d, 1
-
-.scan_loop:
-    cmp r13, r12
-    jae .poll_loop
-    lea rdi, [pollfds]
-    lea rdi, [rdi + r13 * pollfd_size]
-    cmp word [rdi + pollfd.revents], 0
-    je .next_entry
-    cmp word [rdi + pollfd.events], POLLOUT
-    je .writable
-
-    ; bool on_readable(struct pollfd *entry)
-    call on_readable
-    jmp .handled
-
-.writable:
-    ; bool on_writable(struct pollfd *entry)
-    call on_writable
-
-.handled:
-    test al, al
-    jz .next_entry
-
-    ; int close(int fd)
-    lea rdx, [pollfds]
-    mov eax, SYS_CLOSE
-    mov edi, [rdx + r13 * pollfd_size + pollfd.fd]
-    syscall
-
-    ; move the last pollfd into the closed connection's slot
-    dec r12
-    mov rax, [rdx + r12 * pollfd_size]
-    mov [rdx + r13 * pollfd_size], rax
-
-    ; re-enable the listener if it was disabled for lack of fds
-    cmp dword [pollfds + pollfd.fd], 0
-    jge .scan_loop
-    not dword [pollfds + pollfd.fd]
-    jmp .scan_loop
-
-.next_entry:
-    inc r13
-    jmp .scan_loop
-    
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
     mov rdx, rax
@@ -275,26 +311,37 @@ _start:
     mov esi, LISTEN_FAILED_MSG_LEN
     call fatal
 
-.poll_failed:
+.epoll_create1_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
     mov rdx, rax
-    lea rdi, [poll_failed_msg]
-    mov esi, POLL_FAILED_MSG_LEN
+    lea rdi, [epoll_create1_failed_msg]
+    mov esi, EPOLL_CREATE1_FAILED_MSG_LEN
     call fatal
 
-; bool on_readable(struct pollfd *entry)
-;   rbx = pollfd entry, r12 = connection socket, r13 = connection state
+.epoll_ctl_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [epoll_ctl_failed_msg]
+    mov esi, EPOLL_CTL_FAILED_MSG_LEN
+    call fatal
+
+.epoll_wait_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov rdx, rax
+    lea rdi, [epoll_wait_failed_msg]
+    mov esi, EPOLL_WAIT_FAILED_MSG_LEN
+    call fatal
+
+; u32 on_readable(i32 fd)
+;   r12 = connection socket, r13 = connection state
 on_readable:
     push rbp
     mov rbp, rsp
-    push rbx
     push r12
     push r13
-    sub rsp, 8
 
-    mov rbx, rdi
-    mov r12d, [rbx + pollfd.fd]
-    imul r13d, r12d, conn_size
+    mov r12d, edi
+    imul r13d, edi, conn_size
     lea rax, [conns]
     add r13, rax
 
@@ -307,9 +354,9 @@ on_readable:
     sub rdx, [r13 + conn.received]
     syscall
     cmp rax, -EAGAIN
-    je .keep_open
+    je .keep_reading
     test rax, rax
-    jle .finished
+    jle .close
     add [r13 + conn.received], rax
 
     ; bool has_header_end(const u8 *buf, u64 len)
@@ -319,46 +366,39 @@ on_readable:
     test al, al
     jnz .request_complete
     cmp qword [r13 + conn.received], REQUEST_BUF_SIZE
-    jb .keep_open
-    jmp .finished
+    jb .keep_reading
+
+.close:
+    xor eax, eax
+    jmp .return
 
 .request_complete:
     mov qword [r13 + conn.sent], 0
 
-    ; bool send_response(i32 fd, struct conn *conn)
+    ; u32 send_response(i32 fd, struct conn *conn)
     mov rsi, r13
     mov edi, r12d
     call send_response
-    test al, al
-    jnz .finished
-    mov word [rbx + pollfd.events], POLLOUT
-    jmp .keep_open
-
-.finished:
-    mov eax, 1
     jmp .return
 
-.keep_open:
-    xor eax, eax
+.keep_reading:
+    mov eax, EPOLLIN
 
 .return:
-    add rsp, 8
     pop r13
     pop r12
-    pop rbx
     pop rbp
     ret
 
-; bool on_writable(struct pollfd *entry)
+; u32 on_writable(i32 fd)
 on_writable:
-    ; bool send_response(i32 fd, struct conn *conn)
-    mov edi, [rdi + pollfd.fd]
+    ; u32 send_response(i32 fd, struct conn *conn)
     imul esi, edi, conn_size
     lea rax, [conns]
     add rsi, rax
     jmp send_response
 
-; bool send_response(i32 fd, struct conn *conn)
+; u32 send_response(i32 fd, struct conn *conn)
 ;   rbx = connection state
 send_response:
     push rbx
@@ -384,12 +424,12 @@ send_response:
     jb .send_loop
 
 .done:
-    mov eax, 1
+    xor eax, eax
     pop rbx
     ret
 
 .would_block:
-    xor eax, eax
+    mov eax, EPOLLOUT
     pop rbx
     ret
     
