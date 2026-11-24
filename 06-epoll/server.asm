@@ -25,11 +25,13 @@ SOMAXCONN       equ 4096
 MSG_NOSIGNAL    equ 0x4000
 
 EPOLL_CTL_ADD   equ 1
+EPOLL_CTL_DEL   equ 2
 EPOLL_CTL_MOD   equ 3
 EPOLLIN         equ 0x0001
 EPOLLOUT        equ 0x0004
 
 EAGAIN          equ 11
+EMFILE          equ 24
 
 PORT            equ 8080
 
@@ -109,6 +111,7 @@ section .bss
 
 ready_events:   resb MAX_EVENTS * epoll_event_size
 new_event:      resb epoll_event_size
+listener_disabled: resb 1
 conns:          resb MAX_FDS * conn_size
 
 section .text
@@ -242,6 +245,23 @@ _start:
     mov eax, SYS_CLOSE
     mov edi, r15d
     syscall
+
+    ; re-enable the listener if it was disabled for lack of fds
+    cmp byte [listener_disabled], 0
+    je .event_loop
+    mov byte [listener_disabled], 0
+
+    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+    mov dword [new_event + epoll_event.events], EPOLLIN
+    mov [new_event + epoll_event.data], rbx
+    mov eax, SYS_EPOLL_CTL
+    mov edi, r12d
+    mov esi, EPOLL_CTL_ADD
+    mov edx, ebx
+    lea r10, [new_event]
+    syscall
+    test rax, rax
+    js .epoll_ctl_failed
     jmp .event_loop
 
 .accept_loop:
@@ -252,6 +272,8 @@ _start:
     xor edx, edx
     mov r10d, SOCK_NONBLOCK
     syscall
+    cmp rax, -EMFILE
+    je .disable_listener
     test rax, rax
     js .event_loop
     mov r15, rax
@@ -282,6 +304,22 @@ _start:
     mov edi, r15d
     syscall
     jmp .accept_loop
+
+.disable_listener:
+    cmp byte [listener_disabled], 0
+    jne .event_loop
+    mov byte [listener_disabled], 1
+
+    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
+    mov eax, SYS_EPOLL_CTL
+    mov edi, r12d
+    mov esi, EPOLL_CTL_DEL
+    mov edx, ebx
+    xor r10d, r10d
+    syscall
+    test rax, rax
+    js .epoll_ctl_failed
+    jmp .event_loop
 
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
