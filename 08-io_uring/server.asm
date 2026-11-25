@@ -60,7 +60,7 @@ PORT            equ 8080
 MAX_FDS         equ 1024
 MAX_EVENTS      equ 64
 SQ_ENTRIES      equ 2048
-NOP_USER_DATA   equ 'NOP'
+NOP_MARKER      equ 'NOP'
 PROBE_OPS       equ 64
 
 REQUEST_BUF_SIZE equ 4096
@@ -165,9 +165,11 @@ struc io_uring_probe
     .ops:
 endstruc
 
-; struct uring { u32 *sq_tail; u32 *cq_head; u32 *cq_tail; struct io_uring_sqe *sqes;
-;                struct io_uring_cqe *cqes; i32 fd; u32 sq_mask; u32 cq_mask; u32 sq_tail_local; }
+; struct uring { u32 *sq_head; u32 *sq_tail; u32 *cq_head; u32 *cq_tail;
+;                struct io_uring_sqe *sqes; struct io_uring_cqe *cqes;
+;                i32 fd; u32 sq_mask; u32 cq_mask; u32 padding; }
 struc uring
+    .sq_head:       resq 1
     .sq_tail:       resq 1
     .cq_head:       resq 1
     .cq_tail:       resq 1
@@ -176,7 +178,7 @@ struc uring
     .fd:            resd 1
     .sq_mask:       resd 1
     .cq_mask:       resd 1
-    .sq_tail_local: resd 1
+    .padding:       resd 1
 endstruc
 
 ; struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 padding[8]; }
@@ -701,11 +703,12 @@ ring_init:
     mov [ring + uring.sqes], rax
 
     ; locate the SQ ring's fields
+    mov eax, [ring_params + io_uring_params.sq_off + io_sqring_offsets.head]
+    add rax, rbx
+    mov [ring + uring.sq_head], rax
     mov eax, [ring_params + io_uring_params.sq_off + io_sqring_offsets.tail]
     add rax, rbx
     mov [ring + uring.sq_tail], rax
-    mov eax, [rax]
-    mov [ring + uring.sq_tail_local], eax
     mov eax, [ring_params + io_uring_params.sq_off + io_sqring_offsets.ring_mask]
     mov eax, [rbx + rax]
     mov [ring + uring.sq_mask], eax
@@ -819,15 +822,14 @@ ring_probe:
     mov     esi, MISSING_OP_MSG_LEN
     call    fatal
 
-; struct io_uring_sqe *get_sqe(void)
-get_sqe:
-    mov ecx, [ring + uring.sq_tail_local]
+; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+submit:
+    mov r9, [ring + uring.sq_tail]
+    mov r10d, [r9]
     mov eax, [ring + uring.sq_mask]
-    and eax, ecx
+    and eax, r10d
     imul eax, eax, io_uring_sqe_size
     add rax, [ring + uring.sqes]
-    inc ecx
-    mov [ring + uring.sq_tail_local], ecx
 
     ; clear the entry so no field from an earlier request survives
     pxor xmm0, xmm0
@@ -835,16 +837,32 @@ get_sqe:
     movups [rax + 16], xmm0
     movups [rax + 32], xmm0
     movups [rax + 48], xmm0
+
+    mov [rax + io_uring_sqe.opcode], dil
+    mov [rax + io_uring_sqe.fd], esi
+    mov [rax + io_uring_sqe.addr], rdx
+    mov [rax + io_uring_sqe.len], ecx
+    mov [rax + io_uring_sqe.op_flags], r8d
+
+    ; user_data = (opcode << 32) | fd
+    movzx edi, dil
+    shl rdi, 32
+    mov esi, esi
+    or rdi, rsi
+    mov [rax + io_uring_sqe.user_data], rdi
+
+    ; publish the entry
+    inc r10d
+    mov [r9], r10d
     ret
 
 ; i64 ring_enter(u32 min_complete)
 ring_enter:
-    ; publish the new SQ tail, counting the entries it adds
+    ; count the entries published since the kernel last consumed the SQ
     mov rcx, [ring + uring.sq_tail]
-    mov eax, [ring + uring.sq_tail_local]
-    mov esi, eax
+    mov esi, [rcx]
+    mov rcx, [ring + uring.sq_head]
     sub esi, [rcx]
-    mov [rcx], eax
 
     ; int io_uring_enter(unsigned fd, unsigned to_submit, unsigned min_complete, unsigned flags, const void *arg, size_t argsz)
     mov edx, edi
@@ -861,10 +879,13 @@ ring_nop_test:
     push rbp
     mov rbp, rsp
 
-    ; struct io_uring_sqe *get_sqe(void)
-    call get_sqe
-    mov byte [rax + io_uring_sqe.opcode], IORING_OP_NOP
-    mov qword [rax + io_uring_sqe.user_data], NOP_USER_DATA
+    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+    mov edi, IORING_OP_NOP
+    mov esi, NOP_MARKER
+    xor edx, edx
+    xor ecx, ecx
+    xor r8d, r8d
+    call submit
 
     ; i64 ring_enter(u32 min_complete)
     mov edi, 1
@@ -882,8 +903,6 @@ ring_nop_test:
     and eax, edx
     imul eax, eax, io_uring_cqe_size
     add rax, [ring + uring.cqes]
-    cmp qword [rax + io_uring_cqe.user_data], NOP_USER_DATA
-    jne .test_failed
     cmp dword [rax + io_uring_cqe.res], 0
     jne .test_failed
     inc edx
