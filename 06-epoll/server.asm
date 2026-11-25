@@ -109,10 +109,10 @@ EPOLL_WAIT_FAILED_MSG_LEN equ $ - epoll_wait_failed_msg
 
 section .bss
 
+conns:          resb MAX_FDS * conn_size
 ready_events:   resb MAX_EVENTS * epoll_event_size
 new_event:      resb epoll_event_size
 listener_disabled: resb 1
-conns:          resb MAX_FDS * conn_size
 
 section .text
 
