@@ -16,6 +16,7 @@ SYS_ACCEPT4     equ 288
 SYS_EPOLL_CREATE1 equ 291
 SYS_IO_URING_SETUP equ 425
 SYS_IO_URING_ENTER equ 426
+SYS_IO_URING_REGISTER equ 427
 
 STDERR_FILENO   equ 2
 
@@ -43,9 +44,16 @@ IORING_OFF_CQ_RING equ 0x8000000
 IORING_OFF_SQES equ 0x10000000
 IORING_ENTER_GETEVENTS equ 1
 IORING_OP_NOP   equ 0
+IORING_OP_ACCEPT equ 13
+IORING_OP_CLOSE equ 19
+IORING_OP_SEND  equ 26
+IORING_OP_RECV  equ 27
+IORING_REGISTER_PROBE equ 8
+IO_URING_OP_SUPPORTED equ 1
 
 EAGAIN          equ 11
 EMFILE          equ 24
+EOPNOTSUPP      equ 95
 
 PORT            equ 8080
 
@@ -53,6 +61,7 @@ MAX_FDS         equ 1024
 MAX_EVENTS      equ 64
 SQ_ENTRIES      equ 2048
 NOP_USER_DATA   equ 'NOP'
+PROBE_OPS       equ 64
 
 REQUEST_BUF_SIZE equ 4096
 HEADER_END      equ `\r\n\r\n`
@@ -138,6 +147,24 @@ struc io_uring_cqe
     .flags:         resd 1
 endstruc
 
+; struct io_uring_probe_op { u8 op; u8 resv; u16 flags; u32 resv2; }
+struc io_uring_probe_op
+    .op:            resb 1
+    .resv:          resb 1
+    .flags:         resw 1
+    .resv2:         resd 1
+endstruc
+
+; struct io_uring_probe { u8 last_op; u8 ops_len; u16 resv; u32 resv2[3];
+;                         struct io_uring_probe_op ops[]; }
+struc io_uring_probe
+    .last_op:       resb 1
+    .ops_len:       resb 1
+    .resv:          resw 1
+    .resv2:         resd 3
+    .ops:
+endstruc
+
 ; struct uring { u32 *sq_tail; u32 *cq_head; u32 *cq_tail; struct io_uring_sqe *sqes;
 ;                struct io_uring_cqe *cqes; i32 fd; u32 sq_mask; u32 cq_mask; u32 sq_tail_local; }
 struc uring
@@ -214,6 +241,14 @@ io_uring_enter_failed_msg: db "io_uring_enter failed", 10
 IO_URING_ENTER_FAILED_MSG_LEN equ $ - io_uring_enter_failed_msg
 nop_test_failed_msg:    db "io_uring NOP self-test failed", 10
 NOP_TEST_FAILED_MSG_LEN equ $ - nop_test_failed_msg
+io_uring_register_failed_msg: db "io_uring_register failed", 10
+IO_URING_REGISTER_FAILED_MSG_LEN equ $ - io_uring_register_failed_msg
+missing_op_msg:         db "io_uring lacks a required operation", 10
+MISSING_OP_MSG_LEN      equ $ - missing_op_msg
+
+required_ops:
+    db IORING_OP_ACCEPT, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_CLOSE
+required_ops_end:
 
     times io_uring_params_size - 120 db 0
     times 120 - io_uring_params_size db 0
@@ -221,16 +256,21 @@ NOP_TEST_FAILED_MSG_LEN equ $ - nop_test_failed_msg
     times 64 - io_uring_sqe_size db 0
     times io_uring_cqe_size - 16 db 0
     times 16 - io_uring_cqe_size db 0
+    times io_uring_probe_size - 16 db 0
+    times 16 - io_uring_probe_size db 0
+    times io_uring_probe_op_size - 8 db 0
+    times 8 - io_uring_probe_op_size db 0
     times -(SQ_ENTRIES < MAX_FDS + 1) db 0
 
 section .bss
 
+ring_params:    resb io_uring_params_size
+ring:           resb uring_size
+probe:          resb io_uring_probe_size + PROBE_OPS * io_uring_probe_op_size
+conns:          resb MAX_FDS * conn_size
 ready_events:   resb MAX_EVENTS * epoll_event_size
 new_event:      resb epoll_event_size
 listener_disabled: resb 1
-ring_params:    resb io_uring_params_size
-ring:           resb uring_size
-conns:          resb MAX_FDS * conn_size
 
 section .text
 
@@ -280,6 +320,9 @@ _start:
 
     ; void ring_init(void)
     call ring_init
+
+    ; void ring_probe(void)
+    call ring_probe
 
     ; void ring_nop_test(void)
     call ring_nop_test
@@ -726,6 +769,54 @@ ring_init:
     mov     rdx, rax
     lea     rdi, [sqes_mmap_failed_msg]
     mov     esi, SQES_MMAP_FAILED_MSG_LEN
+    call    fatal
+
+; void ring_probe(void)
+ring_probe:
+    push rbp
+    mov rbp, rsp
+
+    ; int io_uring_register(unsigned fd, unsigned opcode, void *arg, unsigned nr_args)
+    mov eax, SYS_IO_URING_REGISTER
+    mov edi, [ring + uring.fd]
+    mov esi, IORING_REGISTER_PROBE
+    lea rdx, [probe]
+    mov r10d, PROBE_OPS
+    syscall
+    test rax, rax
+    js .register_failed
+
+    ; check every required opcode against the kernel's answer
+    lea rsi, [required_ops]
+    lea rdi, [required_ops_end]
+    movzx ecx, byte [probe + io_uring_probe.ops_len]
+    lea rdx, [probe + io_uring_probe.ops]
+
+.check_loop:
+    movzx eax, byte [rsi]
+    cmp eax, ecx
+    jae .missing_op
+    test word [rdx + rax * io_uring_probe_op_size + io_uring_probe_op.flags], IO_URING_OP_SUPPORTED
+    jz .missing_op
+    inc rsi
+    cmp rsi, rdi
+    jb .check_loop
+
+    pop rbp
+    ret
+
+.register_failed:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov     rdx, rax
+    lea     rdi, [io_uring_register_failed_msg]
+    mov     esi, IO_URING_REGISTER_FAILED_MSG_LEN
+    call    fatal
+
+.missing_op:
+    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
+    mov     rdx, -EOPNOTSUPP
+    lea     rdi, [missing_op_msg]
+    mov     esi, MISSING_OP_MSG_LEN
     call    fatal
 
 ; struct io_uring_sqe *get_sqe(void)
