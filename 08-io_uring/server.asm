@@ -1,19 +1,12 @@
 default rel
 
-SYS_READ        equ 0
 SYS_WRITE       equ 1
-SYS_CLOSE       equ 3
 SYS_MMAP        equ 9
 SYS_SOCKET      equ 41
-SYS_SENDTO      equ 44
 SYS_BIND        equ 49
 SYS_LISTEN      equ 50
 SYS_SETSOCKOPT  equ 54
 SYS_EXIT_GROUP  equ 231
-SYS_EPOLL_WAIT  equ 232
-SYS_EPOLL_CTL   equ 233
-SYS_ACCEPT4     equ 288
-SYS_EPOLL_CREATE1 equ 291
 SYS_IO_URING_SETUP equ 425
 SYS_IO_URING_ENTER equ 426
 SYS_IO_URING_REGISTER equ 427
@@ -27,23 +20,15 @@ MAP_POPULATE    equ 0x8000
 
 AF_INET         equ 2
 SOCK_STREAM     equ 1
-SOCK_NONBLOCK   equ 0x800
 SOL_SOCKET      equ 1
 SO_REUSEADDR    equ 2
 SOMAXCONN       equ 4096
 MSG_NOSIGNAL    equ 0x4000
 
-EPOLL_CTL_ADD   equ 1
-EPOLL_CTL_DEL   equ 2
-EPOLL_CTL_MOD   equ 3
-EPOLLIN         equ 0x0001
-EPOLLOUT        equ 0x0004
-
 IORING_OFF_SQ_RING equ 0
 IORING_OFF_CQ_RING equ 0x8000000
 IORING_OFF_SQES equ 0x10000000
 IORING_ENTER_GETEVENTS equ 1
-IORING_OP_NOP   equ 0
 IORING_OP_ACCEPT equ 13
 IORING_OP_CLOSE equ 19
 IORING_OP_SEND  equ 26
@@ -51,33 +36,21 @@ IORING_OP_RECV  equ 27
 IORING_REGISTER_PROBE equ 8
 IO_URING_OP_SUPPORTED equ 1
 
-EAGAIN          equ 11
-EMFILE          equ 24
 EOPNOTSUPP      equ 95
 
 PORT            equ 8080
 
 MAX_FDS         equ 1024
-MAX_EVENTS      equ 64
 SQ_ENTRIES      equ 2048
-NOP_MARKER      equ 'NOP'
 PROBE_OPS       equ 64
 
 REQUEST_BUF_SIZE equ 4096
 HEADER_END      equ `\r\n\r\n`
 
-; struct epoll_event { u32 events; u64 data; } (packed on x86-64)
-struc epoll_event
-    .events:        resd 1
-    .data:          resq 1
-endstruc
-
-; struct conn { u64 received; u64 sent; u32 events; u32 padding; u8 buf[4096]; }
+; struct conn { u64 received; u64 sent; u8 buf[4096]; }
 struc conn
     .received:      resq 1
     .sent:          resq 1
-    .events:        resd 1
-    .padding:       resd 1
     .buf:           resb REQUEST_BUF_SIZE
 endstruc
 
@@ -225,12 +198,6 @@ bind_failed_msg:        db "bind failed", 10
 BIND_FAILED_MSG_LEN     equ $ - bind_failed_msg
 listen_failed_msg:      db "listen failed", 10
 LISTEN_FAILED_MSG_LEN   equ $ - listen_failed_msg
-epoll_create1_failed_msg: db "epoll_create1 failed", 10
-EPOLL_CREATE1_FAILED_MSG_LEN equ $ - epoll_create1_failed_msg
-epoll_ctl_failed_msg:   db "epoll_ctl failed", 10
-EPOLL_CTL_FAILED_MSG_LEN equ $ - epoll_ctl_failed_msg
-epoll_wait_failed_msg:  db "epoll_wait failed", 10
-EPOLL_WAIT_FAILED_MSG_LEN equ $ - epoll_wait_failed_msg
 io_uring_setup_failed_msg: db "io_uring_setup failed", 10
 IO_URING_SETUP_FAILED_MSG_LEN equ $ - io_uring_setup_failed_msg
 sq_ring_mmap_failed_msg: db "SQ ring mmap failed", 10
@@ -241,8 +208,6 @@ sqes_mmap_failed_msg:   db "SQE array mmap failed", 10
 SQES_MMAP_FAILED_MSG_LEN equ $ - sqes_mmap_failed_msg
 io_uring_enter_failed_msg: db "io_uring_enter failed", 10
 IO_URING_ENTER_FAILED_MSG_LEN equ $ - io_uring_enter_failed_msg
-nop_test_failed_msg:    db "io_uring NOP self-test failed", 10
-NOP_TEST_FAILED_MSG_LEN equ $ - nop_test_failed_msg
 io_uring_register_failed_msg: db "io_uring_register failed", 10
 IO_URING_REGISTER_FAILED_MSG_LEN equ $ - io_uring_register_failed_msg
 missing_op_msg:         db "io_uring lacks a required operation", 10
@@ -262,7 +227,7 @@ required_ops_end:
     times 16 - io_uring_probe_size db 0
     times io_uring_probe_op_size - 8 db 0
     times 8 - io_uring_probe_op_size db 0
-    times -(SQ_ENTRIES < MAX_FDS + 1) db 0
+    times -(SQ_ENTRIES < MAX_FDS + 2) db 0
 
 section .bss
 
@@ -270,22 +235,18 @@ ring_params:    resb io_uring_params_size
 ring:           resb uring_size
 probe:          resb io_uring_probe_size + PROBE_OPS * io_uring_probe_op_size
 conns:          resb MAX_FDS * conn_size
-ready_events:   resb MAX_EVENTS * epoll_event_size
-new_event:      resb epoll_event_size
-listener_disabled: resb 1
 
 section .text
 
 global _start
 
 ; noreturn void _start(void)
-;   rbx = listening socket, r12 = epoll instance, r13 = ready event count
-;   r14 = ready event index, r15 = current fd
+;   rbx = listening socket, r12 = CQ head
 _start:
     ; int socket(int domain, int type, int protocol)
     mov eax, SYS_SOCKET
     mov edi, AF_INET
-    mov esi, SOCK_STREAM | SOCK_NONBLOCK
+    mov esi, SOCK_STREAM
     xor edx, edx
     syscall
     test rax, rax
@@ -326,169 +287,63 @@ _start:
     ; void ring_probe(void)
     call ring_probe
 
-    ; void ring_nop_test(void)
-    call ring_nop_test
-
-    ; int epoll_create1(int flags)
-    mov eax, SYS_EPOLL_CREATE1
-    xor edi, edi
-    syscall
-    test rax, rax
-    js .epoll_create1_failed
-    mov r12, rax
-
-    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
-    mov dword [new_event + epoll_event.events], EPOLLIN
-    mov [new_event + epoll_event.data], rbx
-    mov eax, SYS_EPOLL_CTL
-    mov edi, r12d
-    mov esi, EPOLL_CTL_ADD
-    mov edx, ebx
-    lea r10, [new_event]
-    syscall
-    test rax, rax
-    js .epoll_ctl_failed
+    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+    mov edi, IORING_OP_ACCEPT
+    mov esi, ebx
+    xor edx, edx
+    xor ecx, ecx
+    xor r8d, r8d
+    call submit
 
 .wait_loop:
-    ; int epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout)
-    mov eax, SYS_EPOLL_WAIT
-    mov edi, r12d
-    lea rsi, [ready_events]
-    mov edx, MAX_EVENTS
-    mov r10d, -1
-    syscall
+    ; i64 ring_enter(u32 min_complete)
+    mov edi, 1
+    call ring_enter
     test rax, rax
-    js .epoll_wait_failed
-    mov r13, rax
-    xor r14d, r14d
+    js .io_uring_enter_failed
+    mov rax, [ring + uring.cq_head]
+    mov r12d, [rax]
 
-.event_loop:
-    cmp r14, r13
-    jae .wait_loop
-    imul eax, r14d, epoll_event_size
-    lea rdx, [ready_events]
-    mov r15, [rdx + rax + epoll_event.data]
-    inc r14
-    cmp r15, rbx
-    je .accept_loop
+.reap_loop:
+    mov rax, [ring + uring.cq_tail]
+    cmp r12d, [rax]
+    je .reaped
+    mov eax, [ring + uring.cq_mask]
+    and eax, r12d
+    imul eax, eax, io_uring_cqe_size
+    add rax, [ring + uring.cqes]
+    inc r12d
 
-    ; dispatch on what the connection is waiting for
-    imul eax, r15d, conn_size
-    lea rdx, [conns]
-    cmp dword [rdx + rax + conn.events], EPOLLOUT
-    je .writable
+    ; dispatch on the opcode stored in user_data's upper half
+    mov edi, [rax + io_uring_cqe.user_data]
+    mov esi, [rax + io_uring_cqe.res]
+    movzx eax, byte [rax + io_uring_cqe.user_data + 4]
+    cmp eax, IORING_OP_RECV
+    je .recv_done
+    cmp eax, IORING_OP_SEND
+    je .send_done
+    cmp eax, IORING_OP_ACCEPT
+    jne .reap_loop
 
-    ; u32 on_readable(i32 fd)
-    mov edi, r15d
-    call on_readable
-    jmp .handled
+    ; void on_accept(i32 listen_fd, i32 res)
+    call on_accept
+    jmp .reap_loop
 
-.writable:
-    ; u32 on_writable(i32 fd)
-    mov edi, r15d
-    call on_writable
+.recv_done:
+    ; void on_recv(i32 fd, i32 res)
+    call on_recv
+    jmp .reap_loop
 
-.handled:
-    test eax, eax
-    jz .close_connection
-    imul ecx, r15d, conn_size
-    lea rdx, [conns]
-    cmp [rdx + rcx + conn.events], eax
-    je .event_loop
-    mov [rdx + rcx + conn.events], eax
+.send_done:
+    ; void on_send(i32 fd, i32 res)
+    call on_send
+    jmp .reap_loop
 
-    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
-    mov [new_event + epoll_event.events], eax
-    mov [new_event + epoll_event.data], r15
-    mov eax, SYS_EPOLL_CTL
-    mov edi, r12d
-    mov esi, EPOLL_CTL_MOD
-    mov edx, r15d
-    lea r10, [new_event]
-    syscall
-    test rax, rax
-    jns .event_loop
-
-.close_connection:
-    ; int close(int fd)
-    mov eax, SYS_CLOSE
-    mov edi, r15d
-    syscall
-
-    ; re-enable the listener if it was disabled for lack of fds
-    cmp byte [listener_disabled], 0
-    je .event_loop
-    mov byte [listener_disabled], 0
-
-    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
-    mov dword [new_event + epoll_event.events], EPOLLIN
-    mov [new_event + epoll_event.data], rbx
-    mov eax, SYS_EPOLL_CTL
-    mov edi, r12d
-    mov esi, EPOLL_CTL_ADD
-    mov edx, ebx
-    lea r10, [new_event]
-    syscall
-    test rax, rax
-    js .epoll_ctl_failed
-    jmp .event_loop
-
-.accept_loop:
-    ; int accept4(int sockfd, struct sockaddr *addr, socklen_t *addrlen, int flags)
-    mov eax, SYS_ACCEPT4
-    mov edi, ebx
-    xor esi, esi
-    xor edx, edx
-    mov r10d, SOCK_NONBLOCK
-    syscall
-    cmp rax, -EMFILE
-    je .disable_listener
-    test rax, rax
-    js .event_loop
-    mov r15, rax
-    cmp r15d, MAX_FDS
-    jae .drop_connection
-
-    ; start the connection in the reading state
-    imul ecx, r15d, conn_size
-    lea rdx, [conns]
-    mov qword [rdx + rcx + conn.received], 0
-    mov qword [rdx + rcx + conn.events], EPOLLIN
-
-    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
-    mov dword [new_event + epoll_event.events], EPOLLIN
-    mov [new_event + epoll_event.data], r15
-    mov eax, SYS_EPOLL_CTL
-    mov edi, r12d
-    mov esi, EPOLL_CTL_ADD
-    mov edx, r15d
-    lea r10, [new_event]
-    syscall
-    test rax, rax
-    jns .accept_loop
-
-.drop_connection:
-    ; int close(int fd)
-    mov eax, SYS_CLOSE
-    mov edi, r15d
-    syscall
-    jmp .accept_loop
-
-.disable_listener:
-    cmp byte [listener_disabled], 0
-    jne .event_loop
-    mov byte [listener_disabled], 1
-
-    ; int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event)
-    mov eax, SYS_EPOLL_CTL
-    mov edi, r12d
-    mov esi, EPOLL_CTL_DEL
-    mov edx, ebx
-    xor r10d, r10d
-    syscall
-    test rax, rax
-    js .epoll_ctl_failed
-    jmp .event_loop
+.reaped:
+    ; hand the reaped CQ slots back to the kernel
+    mov rax, [ring + uring.cq_head]
+    mov [rax], r12d
+    jmp .wait_loop
 
 .socket_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
@@ -518,53 +373,76 @@ _start:
     mov esi, LISTEN_FAILED_MSG_LEN
     call fatal
 
-.epoll_create1_failed:
+.io_uring_enter_failed:
     ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [epoll_create1_failed_msg]
-    mov esi, EPOLL_CREATE1_FAILED_MSG_LEN
-    call fatal
+    mov     rdx, rax
+    lea     rdi, [io_uring_enter_failed_msg]
+    mov     esi, IO_URING_ENTER_FAILED_MSG_LEN
+    call    fatal
 
-.epoll_ctl_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [epoll_ctl_failed_msg]
-    mov esi, EPOLL_CTL_FAILED_MSG_LEN
-    call fatal
+; void on_accept(i32 listen_fd, i32 res)
+;   r12 = new connection socket
+on_accept:
+    push rbp
+    mov rbp, rsp
+    push r12
+    sub rsp, 8
 
-.epoll_wait_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov rdx, rax
-    lea rdi, [epoll_wait_failed_msg]
-    mov esi, EPOLL_WAIT_FAILED_MSG_LEN
-    call fatal
+    mov r12d, esi
 
-; u32 on_readable(i32 fd)
+    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+    mov esi, edi
+    mov edi, IORING_OP_ACCEPT
+    xor edx, edx
+    xor ecx, ecx
+    xor r8d, r8d
+    call submit
+
+    test r12d, r12d
+    js .return
+    cmp r12d, MAX_FDS
+    jae .reject
+    imul eax, r12d, conn_size
+    lea rdx, [conns]
+    mov qword [rdx + rax + conn.received], 0
+
+    ; void submit_recv(i32 fd)
+    mov edi, r12d
+    add rsp, 8
+    pop r12
+    pop rbp
+    jmp submit_recv
+
+.reject:
+    ; void submit_close(i32 fd)
+    mov edi, r12d
+    add rsp, 8
+    pop r12
+    pop rbp
+    jmp submit_close
+
+.return:
+    add rsp, 8
+    pop r12
+    pop rbp
+    ret
+
+; void on_recv(i32 fd, i32 res)
 ;   r12 = connection socket, r13 = connection state
-on_readable:
+on_recv:
     push rbp
     mov rbp, rsp
     push r12
     push r13
 
     mov r12d, edi
+    test esi, esi
+    jle .close
     imul r13d, edi, conn_size
     lea rax, [conns]
     add r13, rax
-
-    ; ssize_t read(int fd, void *buf, size_t count)
-    mov eax, SYS_READ
-    mov edi, r12d
-    lea rsi, [r13 + conn.buf]
-    add rsi, [r13 + conn.received]
-    mov edx, REQUEST_BUF_SIZE
-    sub rdx, [r13 + conn.received]
-    syscall
-    cmp rax, -EAGAIN
-    je .keep_reading
-    test rax, rax
-    jle .close
-    add [r13 + conn.received], rax
+    mov esi, esi
+    add [r13 + conn.received], rsi
 
     ; bool has_header_end(const u8 *buf, u64 len)
     lea rdi, [r13 + conn.buf]
@@ -573,72 +451,93 @@ on_readable:
     test al, al
     jnz .request_complete
     cmp qword [r13 + conn.received], REQUEST_BUF_SIZE
-    jb .keep_reading
+    jae .close
 
-.close:
-    xor eax, eax
-    jmp .return
+    ; void submit_recv(i32 fd)
+    mov edi, r12d
+    pop r13
+    pop r12
+    pop rbp
+    jmp submit_recv
 
 .request_complete:
     mov qword [r13 + conn.sent], 0
 
-    ; u32 send_response(i32 fd, struct conn *conn)
-    mov rsi, r13
+    ; void submit_send(i32 fd)
     mov edi, r12d
-    call send_response
-    jmp .return
-
-.keep_reading:
-    mov eax, EPOLLIN
-
-.return:
     pop r13
     pop r12
     pop rbp
-    ret
+    jmp submit_send
 
-; u32 on_writable(i32 fd)
-on_writable:
-    ; u32 send_response(i32 fd, struct conn *conn)
-    imul esi, edi, conn_size
-    lea rax, [conns]
-    add rsi, rax
-    jmp send_response
+.close:
+    ; void submit_close(i32 fd)
+    mov edi, r12d
+    pop r13
+    pop r12
+    pop rbp
+    jmp submit_close
 
-; u32 send_response(i32 fd, struct conn *conn)
-;   rbx = connection state
-send_response:
-    push rbx
-    mov rbx, rsi
+; void on_send(i32 fd, i32 res)
+on_send:
+    ; void submit_close(i32 fd)
+    test esi, esi
+    jle submit_close
 
-.send_loop:
-    ; ssize_t sendto(int sockfd, const void *buf, size_t len, int flags, const struct sockaddr *dest_addr, socklen_t addrlen)
-    mov eax, SYS_SENDTO
-    lea rsi, [response]
-    add rsi, [rbx + conn.sent]
-    mov edx, RESPONSE_LEN
-    sub rdx, [rbx + conn.sent]
-    mov r10d, MSG_NOSIGNAL
+    imul eax, edi, conn_size
+    lea rdx, [conns]
+    add rdx, rax
+    mov esi, esi
+    add [rdx + conn.sent], rsi
+
+    ; void submit_send(i32 fd)
+    cmp qword [rdx + conn.sent], RESPONSE_LEN
+    jb submit_send
+
+    ; void submit_close(i32 fd)
+    jmp submit_close
+
+; void submit_recv(i32 fd)
+submit_recv:
+    imul eax, edi, conn_size
+    lea rdx, [conns]
+    add rax, rdx
+    mov r9, [rax + conn.received]
+
+    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+    lea rdx, [rax + r9 + conn.buf]
+    mov ecx, REQUEST_BUF_SIZE
+    sub ecx, r9d
+    mov esi, edi
+    mov edi, IORING_OP_RECV
     xor r8d, r8d
-    xor r9d, r9d
-    syscall
-    cmp eax, -EAGAIN
-    je .would_block
-    test rax, rax
-    jle .done
-    add [rbx + conn.sent], rax
-    cmp qword [rbx + conn.sent], RESPONSE_LEN
-    jb .send_loop
+    jmp submit
 
-.done:
-    xor eax, eax
-    pop rbx
-    ret
+; void submit_send(i32 fd)
+submit_send:
+    imul eax, edi, conn_size
+    lea rdx, [conns]
+    mov r9, [rdx + rax + conn.sent]
 
-.would_block:
-    mov eax, EPOLLOUT
-    pop rbx
-    ret
+    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+    lea rdx, [response]
+    add rdx, r9
+    mov ecx, RESPONSE_LEN
+    sub ecx, r9d
+    mov esi, edi
+    mov edi, IORING_OP_SEND
+    mov r8d, MSG_NOSIGNAL
+    jmp submit
+
+; void submit_close(i32 fd)
+submit_close:
+    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
+    mov esi, edi
+    mov edi, IORING_OP_CLOSE
+    xor edx, edx
+    xor ecx, ecx
+    xor r8d, r8d
+    jmp submit
 
 ; void ring_init(void)
 ;   rbx = SQ ring mapping, r12 = CQ ring mapping
@@ -874,57 +773,6 @@ ring_enter:
     syscall
     ret
 
-; void ring_nop_test(void)
-ring_nop_test:
-    push rbp
-    mov rbp, rsp
-
-    ; void submit(u8 opcode, i32 fd, u64 addr, u32 len, u32 op_flags)
-    mov edi, IORING_OP_NOP
-    mov esi, NOP_MARKER
-    xor edx, edx
-    xor ecx, ecx
-    xor r8d, r8d
-    call submit
-
-    ; i64 ring_enter(u32 min_complete)
-    mov edi, 1
-    call ring_enter
-    test rax, rax
-    js .enter_failed
-
-    ; take the NOP's completion off the CQ ring
-    mov rcx, [ring + uring.cq_head]
-    mov edx, [rcx]
-    mov rsi, [ring + uring.cq_tail]
-    cmp edx, [rsi]
-    je .test_failed
-    mov eax, [ring + uring.cq_mask]
-    and eax, edx
-    imul eax, eax, io_uring_cqe_size
-    add rax, [ring + uring.cqes]
-    cmp dword [rax + io_uring_cqe.res], 0
-    jne .test_failed
-    inc edx
-    mov [rcx], edx
-
-    pop rbp
-    ret
-
-.enter_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov     rdx, rax
-    lea     rdi, [io_uring_enter_failed_msg]
-    mov     esi, IO_URING_ENTER_FAILED_MSG_LEN
-    call    fatal
-
-.test_failed:
-    ; noreturn void fatal(const char *msg, u64 len, i64 neg_errno)
-    mov     rdx, -1
-    lea     rdi, [nop_test_failed_msg]
-    mov     esi, NOP_TEST_FAILED_MSG_LEN
-    call    fatal
-    
 ; bool has_header_end(const u8 *buf, u64 len)
 has_header_end:
     xor eax, eax
